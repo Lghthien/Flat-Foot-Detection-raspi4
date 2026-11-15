@@ -14,22 +14,15 @@ ALLOWED_HOSTS = [
 ]
 
 INSTALLED_APPS = [
-    "django.contrib.admin",
-    "django.contrib.auth",
     "django.contrib.contenttypes",
-    "django.contrib.sessions",
-    "django.contrib.messages",
     "django.contrib.staticfiles",
     "camera.apps.CameraConfig",
 ]
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
-    "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
-    "django.contrib.auth.middleware.AuthenticationMiddleware",
-    "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 
@@ -43,8 +36,6 @@ TEMPLATES = [
         "OPTIONS": {
             "context_processors": [
                 "django.template.context_processors.request",
-                "django.contrib.auth.context_processors.auth",
-                "django.contrib.messages.context_processors.messages",
             ]
         },
     }
@@ -53,6 +44,7 @@ TEMPLATES = [
 WSGI_APPLICATION = "ds325_project.wsgi.application"
 ASGI_APPLICATION = "ds325_project.asgi.application"
 
+# No models are used: photos are analysed in memory and never stored.
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
@@ -68,7 +60,10 @@ USE_TZ = True
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
-MEDIA_ROOT = Path(os.environ.get("DS325_MEDIA_ROOT", BASE_DIR / "media")).resolve()
+
+# Two photos of up to 12 MB each per analysis request.
+FILE_UPLOAD_MAX_MEMORY_SIZE = 12 * 1024 * 1024
+DATA_UPLOAD_MAX_MEMORY_SIZE = 25 * 1024 * 1024
 
 
 def _env_int(name, default):
@@ -81,5 +76,5 @@ DS325_CAMERA_OPTIONS = {
     "height": _env_int("DS325_CAMERA_HEIGHT", 480),
     "fps": _env_int("DS325_CAMERA_FPS", 15),
 }
-DS325_FFMPEG_PRESET = os.environ.get("DS325_FFMPEG_PRESET", "ultrafast")
-DS325_SHOW_ALL_DEVICES = os.environ.get("DS325_SHOW_ALL_DEVICES", "0") == "1"
+# Frames averaged (per-pixel median) into each still photo.
+FOOTSCAN_CAPTURE_FRAMES = max(1, min(15, _env_int("FOOTSCAN_CAPTURE_FRAMES", 5)))

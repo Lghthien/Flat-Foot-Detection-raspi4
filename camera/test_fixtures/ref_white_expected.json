@@ -1,0 +1,12 @@
+{
+  "reason": null,
+  "mask_pixels": 21133,
+  "areas": [
+    5729,
+    5920,
+    7614
+  ],
+  "arch_index": 0.3073249234283341,
+  "verdict": "flat",
+  "toes_excluded": true
+}

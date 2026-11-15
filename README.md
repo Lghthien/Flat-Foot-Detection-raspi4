@@ -1,87 +1,96 @@
-# DS325 Studio
+# Pi FootScan
 
-Django web interface for a SoftKinetic DS325 camera on Linux/Raspberry Pi.
+Footprint capture and analysis station on a Raspberry Pi 4 with a SoftKinetic
+DS325 camera (any V4L2 camera works) under a glass plate.
 
-For Flutter or other client integrations, see the [Camera API guide](API.md).
+1. The person stands on the glass; a photo is taken with the LED **off**.
+2. The LED is switched **on** without moving the foot; a second photo is taken.
+3. The Pi subtracts the two photos to find the part of the sole that touches
+   the glass, splits it into heel, midfoot and forefoot, computes the
+   **Arch Index** and compares it with the reference range for the age.
+
+The analysis is the FootSense algorithm (`thien.py`), ported in
+[camera/footprint.py](camera/footprint.py); the test suite checks that it gives
+identical results on the FootSense reference photo pairs.
+
+Use the web page on the Pi, or the Flutter app (`Foot_app`). Both use the
+[HTTP API](API.md).
 
 ## Project structure
 
 ```text
-ds325_studio/
-├── camera/                 # Camera logic, API, templates, CSS, JavaScript
-├── ds325_project/          # Django settings and app entry points (ASGI/WSGI)
-├── media/
-│   ├── photos/             # Captured photos
-│   └── videos/             # Recorded videos
-├── .venv/                  # Python virtual environment
-├── manage.py               # Django management command entry point
-├── ds325_cam.py            # Compatibility launcher
-├── requirements.txt        # Python dependencies
-└── README.md
+camera/
+├── footprint.py        # Footprint segmentation + Arch Index (port of thien.py)
+├── analysis.py         # Decode uploads, run the analysis, build the JSON report
+├── services.py         # DS325 / V4L2 camera thread, still capture, orientation
+├── views.py, urls.py   # Web page and API
+├── templates/, static/ # Web page (HTML, CSS, JS)
+├── test_fixtures/      # Reference photo pairs with thien.py results
+└── tests.py
+ds325_project/          # Django settings
+manage.py, ds325_cam.py # Entry points
 ```
 
-## Install
-
-Install the system camera utilities and Python dependencies:
+## Install on the Raspberry Pi
 
 ```bash
-sudo apt install python3-venv python3-opencv python3-numpy v4l-utils ffmpeg
+sudo apt install python3-venv python3-opencv python3-numpy v4l-utils
 python3 -m venv --system-site-packages .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-On a non-Raspberry Pi Linux host, install compatible `numpy` and
-`opencv-python-headless` packages in the virtual environment as well.
+On another Linux host, also install `numpy` and `opencv-python-headless` in
+the virtual environment.
 
 ## Run
 
 ```bash
-cd ~/Downloads/ds325_studio
-source .venv/bin/activate
-python manage.py migrate
-python manage.py createsuperuser
-python manage.py runserver 0.0.0.0:8000
+. .venv/bin/activate
+python manage.py runserver 0.0.0.0:8000     # or: python ds325_cam.py
 ```
 
-Open `http://<Pi-IP>:8000`. The compatibility entry point
-`python ds325_cam.py` also starts Django's development server.
-Open `http://<Pi-IP>:8000/admin/` and sign in with the superuser created above
-to use Django Admin.
-On the camera page, use `+`/`−` or the mouse wheel to zoom the live preview
-from 25% to 400%; drag the zoomed image to inspect other areas and select
-`Reset` to restore 100%.
+Open `http://<Pi-IP>:8000`. No database migration or admin account is needed:
+photos are analysed in memory and never stored.
 
-The guided foot capture workflow records four labeled views per session: the
-left sole, right sole, left medial arch, and right medial arch. Photos are
-tagged with an automatically generated session ID and view name in the gallery
-and filename. Use anonymized records only. This workflow organizes images; it
-does not diagnose medical conditions.
+On the page:
 
-Camera settings can be supplied through environment variables:
-`DS325_CAMERA_INDEX`, `DS325_CAMERA_WIDTH`, `DS325_CAMERA_HEIGHT`,
-`DS325_CAMERA_FPS`, `DS325_FFMPEG_PRESET`, and `DS325_SHOW_ALL_DEVICES=1`.
-If the configured camera index is not a detected external camera, the app
-automatically selects the first detected external camera (for example
-`/dev/video1` on some Raspberry Pi setups).
-For lower live-view latency on Raspberry Pi, the defaults are 640x480 at 15 FPS,
-JPEG quality 75, and no sharpening. You can choose 1280x720 in the camera page
-when you prefer more detail, at the cost of higher CPU/network load.
-Media is stored in `media/photos` and `media/videos`; set `DS325_MEDIA_ROOT` to
-change the root directory.
+1. **Start live view** and position the foot. Use **Rotate / Mirror / Flip**
+   once so the foot appears upright; the setting is kept until the server
+   restarts.
+2. Switch the LED off → **Capture LED off**.
+3. Switch the LED on, keep still → **Capture LED on**.
+4. Enter the age → **Analyse footprint**.
 
-The camera is initialized on the first request. The server controls camera
-hardware and has no user login, so only expose it to a trusted LAN. For a
-production deployment, configure `DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS`,
-set `DJANGO_DEBUG=0`, collect static assets with `python manage.py collectstatic`,
-and use a production WSGI server with a single worker because one camera device
-cannot be shared between multiple independent camera-service workers. Django's
-`runserver` is for development only.
+You can also drop an existing LED-off / LED-on pair into the two photo slots.
+If HEEL and TOES are detected the wrong way round, select **Swap heel / toes**.
 
-Run the application checks and tests with:
+## Configuration
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `DS325_CAMERA_INDEX` | `0` | `/dev/videoN`; the first external camera is used if N is not one |
+| `DS325_CAMERA_WIDTH` / `DS325_CAMERA_HEIGHT` | `640` / `480` | Capture resolution |
+| `DS325_CAMERA_FPS` | `15` | Capture frame rate |
+| `FOOTSCAN_CAPTURE_FRAMES` | `5` | Frames combined (median) into each still photo |
+| `DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS`, `DJANGO_DEBUG` | | Set for deployment (`DJANGO_DEBUG=0`) |
+
+Tips for reliable results: keep the camera's exposure stable between the two
+photos (lock it with `v4l2-ctl` if your camera adjusts exposure when the LED
+turns on), keep the whole foot inside the frame, and do not move between the
+two photos.
+
+## Security
+
+The server controls the camera and has no login. Run it only on a private,
+trusted network. For a permanent installation use a production WSGI server
+with a **single** worker process (one camera cannot be shared between
+workers); `runserver` is for development. The Arch Index is a screening aid,
+not a diagnosis.
+
+## Tests
 
 ```bash
 python manage.py check
 python manage.py test camera
 ```
-# Flat-Foot-Detection

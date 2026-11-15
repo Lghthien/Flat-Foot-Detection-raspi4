@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compatibility launcher for the Django-based DS325 Studio."""
+"""Compatibility launcher for the Pi FootScan Django server."""
 
 import os
 import sys

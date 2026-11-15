@@ -1,51 +1,29 @@
 import json
 import logging
-import mimetypes
-import re
-from pathlib import Path
 
+import cv2
 from django.conf import settings
-from django.http import (
-    FileResponse,
-    Http404,
-    HttpResponse,
-    JsonResponse,
-    StreamingHttpResponse,
-)
+from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 from django.shortcuts import render
-from django.utils.http import content_disposition_header
 from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_GET, require_POST
 
+from . import analysis
+from .errors import ApiError
 from .runtime import get_camera
-from .services import (
-    ApiError,
-    PHOTO_DIR,
-    VIDEO_DIR,
-    list_devices,
-    media_list,
-    v4l2_controls,
-    v4l2_set,
-)
+from .services import MAX_CAPTURE_FRAMES, MIN_CAPTURE_FRAMES
 
 logger = logging.getLogger(__name__)
 
-
-@ensure_csrf_cookie
-@never_cache
-def index(request):
-    response = render(request, "camera/index.html")
-    response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-    response["Pragma"] = "no-cache"
-    return response
+API_VERSION = 2
 
 
 def _json_error(error):
     return JsonResponse({"error": error.msg}, status=error.code)
 
 
-def _request_data(request):
+def _json_body(request):
     try:
         data = json.loads(request.body or b"{}")
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -55,126 +33,108 @@ def _request_data(request):
     return data
 
 
+def _no_store(response):
+    response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response["Pragma"] = "no-cache"
+    return response
+
+
+@ensure_csrf_cookie
+@never_cache
+@require_GET
+def index(request):
+    return _no_store(
+        render(
+            request,
+            "camera/index.html",
+            {
+                "capture_frames": settings.FOOTSCAN_CAPTURE_FRAMES,
+                "default_age": 25,
+                "min_age": analysis.MIN_AGE,
+                "max_age": analysis.MAX_AGE,
+            },
+        )
+    )
+
+
 @require_GET
 def api_status(request):
-    return JsonResponse(get_camera().status())
-
-
-@require_GET
-def api_devices(request):
-    return JsonResponse({"devices": list_devices(settings.DS325_SHOW_ALL_DEVICES)})
-
-
-@require_GET
-def api_controls(request):
-    controls = v4l2_controls(get_camera().get("index"))
-    return JsonResponse({"available": controls is not None, "controls": controls or []})
-
-
-@require_GET
-def api_media(request):
-    return JsonResponse(media_list(get_camera()))
+    status = get_camera().status()
+    status.update(
+        {
+            "service": "footscan",
+            "api_version": API_VERSION,
+            "capture": {
+                "default_frames": settings.FOOTSCAN_CAPTURE_FRAMES,
+                "min_frames": MIN_CAPTURE_FRAMES,
+                "max_frames": MAX_CAPTURE_FRAMES,
+            },
+            "analysis": {
+                "max_image_bytes": analysis.MAX_IMAGE_BYTES,
+                "min_age": analysis.MIN_AGE,
+                "max_age": analysis.MAX_AGE,
+            },
+        }
+    )
+    return _no_store(JsonResponse(status))
 
 
 @require_POST
 def api_settings(request):
     try:
         camera = get_camera()
-        camera.update(_request_data(request))
+        camera.update(_json_body(request))
         return JsonResponse(camera.status())
     except ApiError as error:
         return _json_error(error)
 
 
 @require_POST
-def api_snapshot(request):
+def api_capture(request):
+    """Capture one still photo (median of several frames) and return it as JPEG."""
     try:
-        data = _request_data(request)
-        name = get_camera().snapshot(
-            data.get("view"),
-            data.get("session_id"),
-        )
-        return JsonResponse({"ok": True, "name": name})
+        data = _json_body(request)
+        frames = data.get("frames", settings.FOOTSCAN_CAPTURE_FRAMES)
+        if isinstance(frames, bool) or not isinstance(frames, int):
+            raise ApiError(400, "frames must be a whole number")
+        image = get_camera().capture_still(frames)
+        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if not ok:
+            raise ApiError(500, "Could not encode the captured photo")
     except ApiError as error:
         return _json_error(error)
+    response = HttpResponse(encoded.tobytes(), content_type="image/jpeg")
+    response["X-Image-Width"] = str(image.shape[1])
+    response["X-Image-Height"] = str(image.shape[0])
+    return _no_store(response)
+
+
+def _upload_bytes(request, field, label):
+    upload = request.FILES.get(field)
+    if upload is None:
+        raise ApiError(400, f"Add the {label} photo ({field}).")
+    if upload.size > analysis.MAX_IMAGE_BYTES:
+        raise ApiError(400, f"The {label} photo exceeds the 12 MB size limit.")
+    return upload.read()
 
 
 @require_POST
-def api_record_start(request):
+def api_analyze(request):
+    """Analyse an LED-off / LED-on photo pair (multipart form) and return JSON."""
     try:
-        return JsonResponse({"ok": True, "name": get_camera().rec.start()})
+        off_image = analysis.decode_image(_upload_bytes(request, "photo_off", "LED-off"), "LED-off")
+        on_image = analysis.decode_image(_upload_bytes(request, "photo_on", "LED-on"), "LED-on")
+        age = analysis.parse_age(request.POST.get("age", ""))
+        flip = analysis.parse_flag(request.POST.get("flip", ""))
+        return JsonResponse(analysis.analyze_pair(off_image, on_image, age, flip))
+    except analysis.FootprintNotFound as error:
+        return JsonResponse({"error": error.msg, "reason": error.reason}, status=error.code)
     except ApiError as error:
         return _json_error(error)
-
-
-@require_POST
-def api_record_stop(request):
-    try:
-        return JsonResponse({"ok": True, "name": get_camera().rec.stop()})
-    except ApiError as error:
-        return _json_error(error)
-
-
-@require_POST
-def api_control(request):
-    try:
-        camera = get_camera()
-        data = _request_data(request)
-        v4l2_set(camera.get("index"), str(data.get("name", "")), data.get("value", 0))
-        return JsonResponse({"ok": True})
-    except ApiError as error:
-        return _json_error(error)
-    except (TypeError, ValueError):
-        return JsonResponse({"error": "Invalid control value"}, status=400)
-
-
-@require_POST
-def api_controls_reset(request):
-    try:
-        camera = get_camera()
-        for control in v4l2_controls(camera.get("index")) or []:
-            if not control["inactive"]:
-                try:
-                    v4l2_set(camera.get("index"), control["name"], control["default"])
-                except ApiError:
-                    continue
-        return JsonResponse({"ok": True})
-    except ApiError as error:
-        return _json_error(error)
-
-
-@require_POST
-def api_media_delete(request):
-    try:
-        camera = get_camera()
-        data = _request_data(request)
-        path = _media_path(str(data.get("kind", "")), str(data.get("name", "")))
-        if camera.rec.active and path.name == camera.rec.name:
-            raise ApiError(409, "The file is currently being recorded")
-        path.unlink()
-        return JsonResponse({"ok": True})
-    except ApiError as error:
-        return _json_error(error)
-    except Http404 as error:
-        return JsonResponse({"error": str(error)}, status=404)
-    except FileNotFoundError:
-        return JsonResponse({"error": "The file no longer exists"}, status=404)
-    except PermissionError:
-        logger.exception("Permission denied while deleting media file")
+    except cv2.error:
+        logger.exception("OpenCV failed while analysing a photo pair")
         return JsonResponse(
-            {
-                "error": (
-                    "The server cannot delete this file. Check that the account "
-                    "running Django has write permission to the media folder."
-                )
-            },
-            status=403,
-        )
-    except OSError:
-        logger.exception("Could not delete media file")
-        return JsonResponse(
-            {"error": "The server could not delete this file. Check the server logs."},
-            status=500,
+            {"error": "Could not process this photo pair. Try capturing it again."}, status=500
         )
 
 
@@ -210,81 +170,5 @@ def stream(request):
     )
     response["Cache-Control"] = "no-cache, private"
     response["Pragma"] = "no-cache"
-    response["Age"] = "0"
+    response["X-Accel-Buffering"] = "no"
     return response
-
-
-def _media_path(kind, name):
-    folders = {"photos": PHOTO_DIR, "videos": VIDEO_DIR}
-    folder = folders.get(kind)
-    if folder is None:
-        raise Http404("Not found")
-    path = folder / Path(name).name
-    if not path.is_file():
-        raise Http404("File not found")
-    return path
-
-
-@require_GET
-def media_file(request, kind, name):
-    path = _media_path(kind, name)
-    size = path.stat().st_size
-    start, end = 0, size - 1
-    status = 200
-    range_header = request.headers.get("Range")
-    if range_header:
-        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
-        if not match or size == 0:
-            return HttpResponse(
-                status=416, headers={"Content-Range": f"bytes */{size}"}
-            )
-        first, last = match.groups()
-        try:
-            if first:
-                start = int(first)
-                if last:
-                    end = min(int(last), size - 1)
-            elif last:
-                start = max(0, size - int(last))
-            else:
-                return HttpResponse(
-                    status=416,
-                    headers={"Content-Range": f"bytes */{size}"},
-                )
-        except ValueError:
-            return HttpResponse(
-                status=416, headers={"Content-Range": f"bytes */{size}"}
-            )
-        if start > end or start >= size:
-            return HttpResponse(
-                status=416, headers={"Content-Range": f"bytes */{size}"}
-            )
-        status = 206
-
-    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    file_obj = path.open("rb")
-    file_obj.seek(start)
-    response = FileResponse(file_obj, status=status, content_type=media_type)
-    response["Accept-Ranges"] = "bytes"
-    response["Content-Length"] = str(end - start + 1)
-    if status == 206:
-        response["Content-Range"] = f"bytes {start}-{end}/{size}"
-    if request.GET.get("dl") is not None:
-        response["Content-Disposition"] = content_disposition_header(
-            as_attachment=True,
-            filename=path.name,
-        )
-    if end >= start:
-        response.streaming_content = _limited_file(
-            response.streaming_content, end - start + 1
-        )
-    return response
-
-
-def _limited_file(chunks, remaining):
-    for chunk in chunks:
-        if remaining <= 0:
-            break
-        data = chunk[:remaining]
-        remaining -= len(data)
-        yield data
