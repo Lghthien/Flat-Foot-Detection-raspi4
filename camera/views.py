@@ -120,9 +120,11 @@ def _upload_bytes(request, field, label):
 
 @require_POST
 def api_analyze(request):
-    """Analyse an LED-off / LED-on photo pair (multipart form) and return JSON."""
+    """Analyse an LED-on photo (optionally with an LED-off photo) sent as a multipart form."""
     try:
-        off_image = analysis.decode_image(_upload_bytes(request, "photo_off", "LED-off"), "LED-off")
+        off_image = None
+        if "photo_off" in request.FILES:
+            off_image = analysis.decode_image(_upload_bytes(request, "photo_off", "LED-off"), "LED-off")
         on_image = analysis.decode_image(_upload_bytes(request, "photo_on", "LED-on"), "LED-on")
         age = analysis.parse_age(request.POST.get("age", ""))
         flip = analysis.parse_flag(request.POST.get("flip", ""))
@@ -132,9 +134,9 @@ def api_analyze(request):
     except ApiError as error:
         return _json_error(error)
     except cv2.error:
-        logger.exception("OpenCV failed while analysing a photo pair")
+        logger.exception("OpenCV failed while analysing a photo")
         return JsonResponse(
-            {"error": "Could not process this photo pair. Try capturing it again."}, status=500
+            {"error": "Could not process this photo. Try capturing it again."}, status=500
         )
 
 

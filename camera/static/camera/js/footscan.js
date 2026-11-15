@@ -3,12 +3,12 @@
 
   const cfg = window.FOOTSCAN;
   const $ = (id) => document.getElementById(id);
-  const SLOTS = ["off", "on"];
-  const LABEL = { off: "LED off", on: "LED on" };
+  const SLOTS = ["on", "off"];
+  const LABEL = { on: "LED on", off: "LED off" };
   const VERDICT_COLOR = { high: "#d97706", normal: "#12a150", flat: "#d92d20" };
 
-  const photos = { off: null, on: null };
-  const photoUrls = { off: null, on: null };
+  const photos = { on: null, off: null };
+  const photoUrls = { on: null, off: null };
   let liveOn = false;
   let busy = false;
   let flip = false;
@@ -105,7 +105,7 @@
     };
     live.src = `${cfg.streamUrl}?t=${Date.now()}`;
     updatePreview();
-    setStatus(message || "Live view on. Place the foot on the glass with the LED off, then capture.");
+    setStatus(message || "Live view on. Place the foot on the glass, switch the LED on, then capture.");
   }
 
   function stopLive() {
@@ -176,12 +176,11 @@
     SLOTS.forEach((slot) => {
       const button = document.querySelector(`[data-capture="${slot}"]`);
       button.textContent = `${photos[slot] ? "Recapture" : "Capture"} ${LABEL[slot]}`;
-      const next = slot === "off" ? !photos.off : Boolean(photos.off) && !photos.on;
-      button.classList.toggle("btn-primary", next);
+      button.classList.toggle("btn-primary", slot === "on" && !photos.on);
       button.disabled = busy;
     });
-    analyzeButton.disabled = busy || !(photos.off && photos.on);
-    clearButton.hidden = !(photos.off || photos.on);
+    analyzeButton.disabled = busy || !photos.on;
+    clearButton.hidden = !(photos.on || photos.off);
   }
 
   function showStill(blob) {
@@ -200,15 +199,9 @@
       const blob = await response.blob();
       setPhoto(slot, new File([blob], `foot-led-${slot}.jpg`, { type: "image/jpeg" }));
       showStill(blob);
-      if (slot === "off") {
-        setStatus(photos.on
-          ? "LED-off photo replaced. Select Analyse footprint."
-          : "LED-off photo captured. Switch the LED on without moving the foot, then capture LED on.");
-      } else {
-        setStatus(photos.off
-          ? "Both photos are ready. Check them below, then select Analyse footprint."
-          : "LED-on photo captured. Capture the LED-off photo too.");
-      }
+      setStatus(slot === "on"
+        ? "LED-on photo captured. Select Analyse footprint, or also capture LED off (backup) without moving the foot."
+        : "LED-off photo captured. It is only used when the LED colour alone cannot be separated.");
     } catch (error) {
       setStatus(error.message || "Could not capture a photo.");
     } finally {
@@ -243,7 +236,7 @@
   clearButton.addEventListener("click", () => {
     SLOTS.forEach((slot) => setPhoto(slot, null));
     showError("");
-    setStatus("Photos cleared. Switch the LED off, then capture LED off.");
+    setStatus("Photos cleared. Switch the LED on, then capture LED on.");
   });
 
   // ------------------------------------------------------------------ analysis
@@ -270,14 +263,14 @@
     analyzeButton.classList.add("is-loading");
     try {
       const form = new FormData();
-      form.append("photo_off", photos.off, photos.off.name || "led-off.jpg");
       form.append("photo_on", photos.on, photos.on.name || "led-on.jpg");
+      if (photos.off) form.append("photo_off", photos.off, photos.off.name || "led-off.jpg");
       form.append("age", String(age));
       form.append("flip", flip ? "1" : "0");
       const result = await (await post(cfg.analyzeUrl, form)).json();
       renderResult(result);
     } catch (error) {
-      showError(error.message || "The analysis failed. Try capturing the photos again.");
+      showError(error.message || "The analysis failed. Try capturing the photo again.");
     } finally {
       busy = false;
       analyzeButton.classList.remove("is-loading");
@@ -292,8 +285,19 @@
 
   function renderResult(result) {
     $("result-age").textContent = `Age ${result.age}`;
-    $("result-off").src = photoUrls.off;
-    $("result-on").src = photoUrls.on;
+    // The Pi puts the photos the right way round when they were in the wrong slots.
+    const litUrl = result.swapped ? photoUrls.off : photoUrls.on;
+    const unlitUrl = result.swapped ? photoUrls.on : photoUrls.off;
+    $("result-on").src = litUrl;
+    $("result-off-panel").hidden = !unlitUrl;
+    if (unlitUrl) $("result-off").src = unlitUrl;
+    const swatch = $("result-led");
+    swatch.hidden = !result.led_color;
+    if (result.led_color) swatch.style.background = result.led_color;
+    $("result-mode-text").textContent = (result.mode === "pair"
+      ? "Footprint = pixels lit by the LED (LED on − LED off): the LED colour alone could not be separated."
+      : "Footprint = LED-coloured area of the LED-on photo (LED colour found automatically).")
+      + (result.swapped ? " The two photos were in the wrong slots and were swapped automatically." : "");
     $("result-footprint").src = result.images.footprint;
     $("result-overlay").src = result.images.overlay;
     $("result-ai").textContent = result.arch_index.toFixed(3);
@@ -309,12 +313,17 @@
       verdictBox.style.setProperty("--verdict", "#78827d");
       $("result-range").textContent = "Age references start at 4 years.";
     }
+    $("result-comment").textContent = result.verdict ? result.verdict.comment : "";
+    $("result-comment").hidden = !result.verdict;
+    $("result-length").textContent =
+      `Foot length L = K → J = ${result.length_px.toFixed(0)} px, split into 3 equal parts of ` +
+      `${result.third_px.toFixed(0)} px: A (heel), B (midfoot), C (forefoot).`;
 
     const bar = $("zone-bar");
     const list = $("zones");
     bar.replaceChildren();
     list.replaceChildren();
-    result.zones.forEach((zone) => {
+    result.zones.forEach((zone, index) => {
       const part = document.createElement("span");
       part.style.width = `${zone.percent}%`;
       part.style.background = zone.color;
@@ -325,7 +334,7 @@
       const name = document.createElement("span");
       const dot = document.createElement("i");
       dot.style.background = zone.color;
-      name.append(dot, zone.name);
+      name.append(dot, `${"ABC"[index]} · ${zone.name}`);
       const value = document.createElement("strong");
       value.textContent = `${zone.percent}%`;
       row.append(name, value);
@@ -343,7 +352,7 @@
   }
 
   $("swap-axis").addEventListener("click", () => {
-    if (!(photos.off && photos.on) || busy) return;
+    if (!photos.on || busy) return;
     flip = !flip;
     analyze();
   });
@@ -356,11 +365,7 @@
   $("retake-all").addEventListener("click", () => {
     SLOTS.forEach((slot) => setPhoto(slot, null));
     $("result").hidden = true;
-    backToCamera("Retaking both photos. Switch the LED off, then capture LED off.");
-  });
-
-  $("retake-keep").addEventListener("click", () => {
-    backToCamera("Both photos are kept. Recapture the one that went wrong, then analyse again.");
+    backToCamera("Retaking the photos. Switch the LED on, then capture LED on.");
   });
 
   // ------------------------------------------------------------------ start

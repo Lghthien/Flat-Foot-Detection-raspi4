@@ -24,14 +24,13 @@ MAX_AREA_RATIO = 0.65  # and at most 65% of the frame
 
 # --- LED mode ---
 MIN_LED_GAIN = 15.0  # minimum brightness gain (mean of 3 channels, 0-255) to count as "lit by the LED"
-LED_LINK_RATIO = 0.10  # join blobs closer than 10% of the short side (heel split from forefoot)
 LED_HOLE_RATIO = 0.01  # only fill holes smaller than 1% of the footprint; the arch hollow stays
 LED_CONTACT_FRACTION = 0.35  # contact = gain >= 35% of the typical gain of the contact area
 LED_OPEN_RATIO = 0.02  # morphological opening (2% of short side) that cuts thin lines
 STRAY_MAX_ELONGATION = 3.0  # extra blobs longer than 3x their width (light streaks, shin edge) are dropped
 SILHOUETTE_MAX_CORE_RATIO = 0.6  # backlit if the contact area is darker than 60% of the background
-LED_ATTACH_RATIO = 0.35  # large clusters (detached heel) are joined if within 35% of the short side
-ATTACH_MIN_AREA = 0.15  # "large cluster" = at least 15% of the main cluster area
+MIN_BLOB_RATIO = 0.01  # lit blobs smaller than 1% of the largest one are noise
+EDGE_BLOB_RATIO = 0.10  # small blobs (< 10% of the largest) touching the frame edge are glare / glass frame
 
 # --- Arch Index references by age ---
 CHILD_TOLERANCE = 0.05  # "Normal Arch Index ±5%" (relative)
@@ -109,7 +108,22 @@ def classify_arch(index, age, tolerance=CHILD_TOLERANCE):
     else:
         code = "normal"
     label_en, label, color = VERDICTS[code]
-    return {"code": code, "en": label_en, "label": label, "color": color, "low": low, "high": high}
+    return {
+        "code": code, "en": label_en, "label": label, "color": color, "low": low, "high": high,
+        "comment": arch_comment(code, index, low, high),
+    }
+
+
+def arch_comment(code, index, low, high):
+    """One-sentence assessment of the sole for the verdict."""
+    span = f"AI = {index:.3f}, normal range {low:.3f} - {high:.3f}."
+    if code == "high":
+        return (span + " The midfoot (B) barely touches the glass, so the arch is higher than "
+                "normal (high arch / pes cavus).")
+    if code == "flat":
+        return (span + " The midfoot (B) covers too much of the footprint, so the arch is lower "
+                "than normal (flat foot / pes planus).")
+    return span + " The midfoot (B) contact is in the normal range, so the arch has a normal height."
 
 
 # --------------------------------------------------------------------------- #
@@ -182,8 +196,8 @@ def led_gain_mask(frame_off, frame_on, info=None):
 
 
 def drop_stray_components(mask):
-    """Drop extra blobs touching the image edge (glass frame, background) or long and thin
-    (shin edge, light streaks).
+    """Drop extra blobs that are small and touch the image edge (glass frame, glare) or are
+    long and thin (shin edge, light streaks).
 
     The largest blob is always kept; toes (round) and a detached heel (high arch) stay.
     """
@@ -198,7 +212,8 @@ def drop_stray_components(mask):
         if index == main_id:
             continue
         x, y, w, h = stats[index, :4]
-        if x == 0 or y == 0 or x + w == width or y + h == height:
+        on_edge = x == 0 or y == 0 or x + w == width or y + h == height
+        if on_edge and stats[index, cv2.CC_STAT_AREA] < EDGE_BLOB_RATIO * stats[main_id, cv2.CC_STAT_AREA]:
             continue
         ys, xs = np.nonzero(labels[y:y + h, x:x + w] == index)
         if len(xs) >= 3:
@@ -215,7 +230,7 @@ def clean_footprint(mask, hole_ratio):
     if count <= 1:
         return None
     areas = stats[1:, cv2.CC_STAT_AREA]
-    keep = 1 + np.flatnonzero(areas >= 0.01 * areas.max())
+    keep = 1 + np.flatnonzero(areas >= MIN_BLOB_RATIO * areas.max())
     foot = np.where(np.isin(labels, keep), 255, 0).astype(np.uint8)
 
     # RETR_CCOMP: a contour with a parent is a hole inside the footprint.
@@ -228,40 +243,8 @@ def clean_footprint(mask, hole_ratio):
     return foot
 
 
-def cluster_boundary(selection):
-    """(x, y) coordinates of the boundary pixels (a 4-neighbour outside) of a region."""
-    padded = np.pad(selection, 1)
-    inner = padded[1:-1, :-2] & padded[1:-1, 2:] & padded[:-2, 1:-1] & padded[2:, 1:-1]
-    ys, xs = np.nonzero(selection & ~inner)
-    return np.stack([xs, ys], axis=1).astype(np.float64)
-
-
-def attach_large_clusters(labels, stats, main_id, max_gap):
-    """Main cluster + LARGE clusters (>= 15% of the main one) no more than max_gap pixels away.
-
-    With a high arch the heel is fully separated from the forefoot, by a gap larger
-    than the normal linking distance; the heel is a large cluster so it is kept,
-    while small distant crumbs are not.
-    """
-    selected = labels == main_id
-    main_edge = cluster_boundary(selected)
-    main_area = stats[main_id, cv2.CC_STAT_AREA]
-    for index in range(1, stats.shape[0]):
-        if index == main_id or stats[index, cv2.CC_STAT_AREA] < ATTACH_MIN_AREA * main_area:
-            continue
-        candidate = labels == index
-        edge = cluster_boundary(candidate)
-        gap2 = min(
-            float(((main_edge[:, None, :] - chunk[None, :, :]) ** 2).sum(axis=2).min())
-            for chunk in np.array_split(edge, max(1, len(edge) // 256))
-        )
-        if gap2 <= max_gap * max_gap:
-            selected |= candidate
-    return selected
-
-
 def finalize_mask(mask, info=None):
-    """Clean the raw mask: keep the largest cluster, fill small holes, smooth the outline."""
+    """Clean the raw mask: keep every lit blob except specks, fill small holes, smooth the outline."""
     height, width = mask.shape[:2]
     small_side = min(height, width)
 
@@ -270,17 +253,8 @@ def finalize_mask(mask, info=None):
     close_kernel = ellipse_kernel(odd(small_side * 0.025))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
 
-    # Group nearby blobs (e.g. separated toes) and keep the largest cluster only.
-    linked = cv2.dilate(mask, ellipse_kernel(odd(small_side * LED_LINK_RATIO)))
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(linked, connectivity=8)
-    if count <= 1:
-        if info is not None:
-            info["reason"] = "no candidate pixels found"
-        return None
-    main_id = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    selected = attach_large_clusters(labels, stats, main_id, LED_ATTACH_RATIO * small_side)
-    mask = np.where(selected, mask, 0).astype(np.uint8)
-
+    # Every lit blob is part of the footprint (heel, forefoot and toes are separate blobs when
+    # the arch or the toe gaps do not touch the glass); clean_footprint drops tiny specks.
     foot = clean_footprint(mask, LED_HOLE_RATIO)
     if foot is None:
         if info is not None:
@@ -320,6 +294,67 @@ def segment_foot_led(frame_off, frame_on, info=None):
     foot = finalize_mask(mask, info=info)
     if foot is None and info is not None and info.get("reason") == "no candidate pixels found":
         info["reason"] = "no LED-lit area found (LED on? foot still?)"
+    return foot
+
+
+# --- Single LED-on photo, any LED colour ---
+MIN_COLOR_STRENGTH = 25.0  # chroma (max - min of B, G, R) a pixel needs to count as LED-coloured
+MIN_COLOR_CONTACT = 40.0  # median chroma of the strongly coloured core; lower = no coloured LED light
+LED_HUE_TOLERANCE = 24  # hue distance (0-255 scale, about 34 degrees) from the LED colour
+
+
+def led_hue(hue, chroma):
+    """Hue (0-255) of the LED: the hue of the most strongly coloured pixels, chroma^2-weighted."""
+    top = chroma >= max(MIN_COLOR_STRENGTH, float(np.percentile(chroma, 95)))
+    if not top.any():
+        return None
+    hist = np.bincount(hue[top], weights=chroma[top] ** 2, minlength=256)
+    half = 7  # circular smoothing over 15 hue steps
+    padded = np.concatenate([hist[-half:], hist, hist[:half]])
+    return int(np.argmax(np.convolve(padded, np.ones(2 * half + 1), mode="valid")))
+
+
+def segment_foot_color(frame_on, info=None):
+    """Segment the footprint from a single LED-ON photo, whatever the LED colour.
+
+    Only the parts of the sole that touch the glass take the LED colour, so:
+      1. the LED colour (hue) is the hue of the most strongly coloured pixels;
+      2. the footprint is every pixel of that hue whose colour is strong enough
+         (chroma above an Otsu threshold, at least MIN_COLOR_STRENGTH).
+    A white LED has no colour to filter on: use the LED-off photo for it.
+    """
+    blurred = cv2.GaussianBlur(frame_on, (7, 7), 0)
+    hue = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV_FULL)[..., 0].astype(np.int32)
+    pixels = blurred.astype(np.float32)
+    chroma = pixels.max(axis=2) - pixels.min(axis=2)
+    center = led_hue(hue, chroma)
+    if center is None:
+        if info is not None:
+            info["reason"] = "no coloured LED light found (LED on? white LEDs need the LED-off photo)"
+        return None
+    distance = np.abs(hue - center)
+    distance = np.minimum(distance, 256 - distance)
+    score = np.where(distance <= LED_HUE_TOLERANCE, chroma, 0).astype(np.uint8)
+    otsu, _ = cv2.threshold(score, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    limit = max(MIN_COLOR_STRENGTH, float(otsu))
+    strong = score > limit
+    mask = np.where(strong, 255, 0).astype(np.uint8)
+    small_side = min(mask.shape[:2])
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, ellipse_kernel(odd(small_side * LED_OPEN_RATIO)))
+    mask = drop_stray_components(mask)
+    if info is not None:
+        info["candidate"] = mask
+    foot = finalize_mask(mask, info=info)
+    core = strong & (foot > 0) if foot is not None else None
+    if foot is not None and (not core.any() or float(np.median(chroma[core])) < MIN_COLOR_CONTACT):
+        foot = None  # only a faint colour tint (room light, glass), not the LED
+        if info is not None:
+            info["reason"] = "no candidate pixels found"
+    if foot is None and info is not None and info.get("reason") == "no candidate pixels found":
+        info["reason"] = "no coloured LED-lit area found (LED on? white LEDs need the LED-off photo)"
+    if foot is not None and info is not None:
+        mean = blurred[foot > 0].reshape(-1, 3).mean(axis=0)
+        info["led_color"] = bgr_to_hex(tuple(int(round(c)) for c in mean))
     return foot
 
 
@@ -369,6 +404,27 @@ def find_toe_line(projection, heel):
     return float(centers[valley]), float(centers[ball])
 
 
+TOE_MAX_BLOB = 0.10  # a separate toe print is smaller than 10% of the largest blob
+
+
+def small_front_blobs(mask, pixels, projection, heel, length):
+    """Boolean selection (per footprint pixel) of small separate blobs lying in the front 40%
+    of the foot (toe prints), or None when there are none."""
+    count, labels = cv2.connectedComponents(mask, connectivity=8)
+    if count <= 2:
+        return None
+    pixel_labels = labels[pixels[:, 1], pixels[:, 0]]
+    areas = np.bincount(pixel_labels, minlength=count)
+    largest = areas[1:].max()
+    toes = np.zeros(len(pixels), dtype=bool)
+    for label in range(1, count):
+        selected = pixel_labels == label
+        if (selected.any() and areas[label] < TOE_MAX_BLOB * largest
+                and projection[selected].mean() > heel + 0.6 * length):
+            toes |= selected
+    return toes if toes.any() and not toes.all() else None
+
+
 def width_in_band(projection, cross, start, stop):
     """Width (5-95 percentile) of the points inside the band [start, stop] along the foot axis."""
     selected = cross[(projection >= start) & (projection <= stop)]
@@ -379,7 +435,7 @@ def width_in_band(projection, cross, start, stop):
 
 
 def draw_footprint_panel(mask, px, py, zones, toes, center, longitudinal, transverse, cuts,
-                         heel_point, toe_point):
+                         heel_point, toe_point, zone_centers):
     """Analysed footprint panel: zone-coloured footprint on white, zone lines across the
     whole panel and red dots at the heel / front of the sole."""
     height, width = mask.shape[:2]
@@ -395,9 +451,23 @@ def draw_footprint_panel(mask, px, py, zones, toes, center, longitudinal, transv
         base = center + boundary * longitudinal
         cv2.line(panel, to_point(base - reach * transverse), to_point(base + reach * transverse),
                  PANEL_LINE_COLOR, 1, cv2.LINE_AA)
-    for point in (heel_point, toe_point):
-        cv2.circle(panel, to_point(point), 6, (0, 0, 255), -1, cv2.LINE_AA)
+    cv2.line(panel, to_point(heel_point), to_point(toe_point), (70, 70, 70), 1, cv2.LINE_AA)
+    for letter, point in zip("ABC", zone_centers):
+        put_text(panel, letter, (int(point[0]) + 4, int(point[1]) + 6), (255, 255, 255), 0.55, 1)
+    draw_landmarks(panel, heel_point, toe_point)
     return panel
+
+
+def draw_landmarks(image, heel_point, toe_point):
+    """Red dots K (back of the heel) and J (front of the sole, at the toe gap) with labels."""
+    img_h, img_w = image.shape[:2]
+    for name, point in (("K", heel_point), ("J", toe_point)):
+        center_point = to_point(point)
+        cv2.circle(image, center_point, 7, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(image, center_point, 5, (0, 0, 255), -1, cv2.LINE_AA)
+        label_x = int(np.clip(center_point[0] + 10, 0, img_w - 20))
+        label_y = int(np.clip(center_point[1] + 5, 15, img_h - 5))
+        put_text(image, name, (label_x, label_y), (0, 0, 255), 0.55, 2)
 
 
 def analyze_foot(frame, mask, toe_trim=0.18, flip=False, age=25, tolerance=CHILD_TOLERANCE, info=None):
@@ -449,13 +519,22 @@ def analyze_foot(frame, mask, toe_trim=0.18, flip=False, age=25, tolerance=CHILD
         toe_line = find_toe_line(projection, low)
         if toe_line is not None:
             (analysis_end, ball_position), toes_found = toe_line, True
+    toe_blobs = None
+    if toe_trim > 0 and not toes_found:
+        # No toe gap along the axis (e.g. toes off to one side): small separate blobs in the
+        # front part of the foot are toes; the sole ends at the front of the remaining blobs.
+        toe_blobs = small_front_blobs(mask, pixels, projection, low, length)
+        if toe_blobs is not None:
+            analysis_end, toes_found = float(projection[~toe_blobs].max()), True
     if analysis_end <= low:
         return None
     first_cut = low + (analysis_end - low) / 3
     second_cut = low + 2 * (analysis_end - low) / 3
 
     in_toes = projection > analysis_end
-    if toes_found:
+    if toe_blobs is not None:
+        in_toes |= toe_blobs
+    elif toes_found:
         # The toe line is slanted (little toe further back), so any separate blob ahead of
         # the ball is a toe; a detached heel (high arch) lies behind and is kept.
         count, labels = cv2.connectedComponents(mask, connectivity=8)
@@ -516,25 +595,24 @@ def analyze_foot(frame, mask, toe_trim=0.18, flip=False, age=25, tolerance=CHILD
     if toes_found:
         draw_cut(analysis_end)
 
-    # Foot axis and HEEL / TOES labels so the detected direction can be checked.
+    # K = back of the heel, J = front of the sole (toe gap); L = |KJ| is split into thirds.
     heel_point = center + low * longitudinal
-    toe_point = center + high * longitudinal
-    cv2.line(overlay, to_point(heel_point), to_point(toe_point), (255, 255, 255), 1, cv2.LINE_AA)
-    img_h, img_w = overlay.shape[:2]
-    for name, point in (("HEEL", heel_point), ("TOES", toe_point)):
-        center_point = to_point(point)
-        cv2.circle(overlay, center_point, 11, (255, 255, 255), -1)
-        cv2.circle(overlay, center_point, 8, (0, 0, 255), -1)
-        label_x = int(np.clip(center_point[0] + 14, 0, img_w - 70))
-        label_y = int(np.clip(center_point[1] + 5, 15, img_h - 5))
-        put_text(overlay, name, (label_x, label_y), (255, 255, 255), 0.55, 1)
+    sole_end_point = center + analysis_end * longitudinal
+    cv2.line(overlay, to_point(heel_point), to_point(sole_end_point), (255, 255, 255), 1, cv2.LINE_AA)
+    draw_landmarks(overlay, heel_point, sole_end_point)
 
     if info is not None:
         cuts = [first_cut, second_cut] + ([analysis_end] if toes_found else [])
-        sole_end_point = center + analysis_end * longitudinal  # front edge of the sole
+        third = (analysis_end - low) / 3
+        zone_centers = [center + (low + (i + 0.5) * third) * longitudinal for i in range(3)]
         info["panel"] = draw_footprint_panel(
             mask, px, py, zones, in_toes if toes_found else None,
-            center, longitudinal, transverse, cuts, heel_point, sole_end_point,
+            center, longitudinal, transverse, cuts, heel_point, sole_end_point, zone_centers,
         )
         info["toes_excluded"] = toes_found
+        info["landmarks"] = {
+            "K": (float(heel_point[0]), float(heel_point[1])),
+            "J": (float(sole_end_point[0]), float(sole_end_point[1])),
+            "length": float(analysis_end - low),
+        }
     return overlay, areas, middle_ratio, verdict

@@ -197,11 +197,20 @@ class ApiTests(SimpleTestCase):
         )
         self.assertEqual(response.status_code, 200, response.content[:300])
         data = response.json()
-        self.assertAlmostEqual(data["arch_index"], expected["arch_index"], places=4)
+        self.assertEqual(data["mode"], "color")  # the red LED colour is found automatically
+        self.assertFalse(data["swapped"])
+        self.assertTrue(data["led_color"].startswith("#"))
+        # Colour filter on one photo vs. thien.py on the pair: same verdict, AI within 0.01.
+        self.assertAlmostEqual(data["arch_index"], expected["arch_index"], delta=0.01)
         self.assertEqual(data["verdict"]["code"], expected["verdict"])
-        self.assertEqual([z["area"] for z in data["zones"]], expected["areas"])
         self.assertAlmostEqual(sum(z["percent"] for z in data["zones"]), 100, delta=0.2)
         self.assertTrue(data["toes_excluded"])
+        self.assertIn("normal height", data["verdict"]["comment"])
+        heel, sole_end = data["landmarks"]["K"], data["landmarks"]["J"]
+        self.assertGreater(heel["y"], sole_end["y"])  # heel at the bottom of the photo
+        distance = ((heel["x"] - sole_end["x"]) ** 2 + (heel["y"] - sole_end["y"]) ** 2) ** 0.5
+        self.assertAlmostEqual(distance, data["length_px"], delta=1.0)
+        self.assertAlmostEqual(data["third_px"] * 3, data["length_px"], delta=0.2)
         self.assertTrue(data["images"]["footprint"].startswith("data:image/jpeg;base64,"))
         self.assertTrue(data["images"]["overlay"].startswith("data:image/jpeg;base64,"))
 
@@ -218,9 +227,73 @@ class ApiTests(SimpleTestCase):
         self.assertIsNone(data["verdict"])
         self.assertTrue(data["flip"])
 
+    def test_single_photo_any_led_colour(self):
+        for name in ("ref_red", "ref_white", "ref_blue"):  # red, mint-green and blue LEDs
+            with self.subTest(name=name):
+                _, on, expected = fixture_pair(name)
+                response = self.post_analyze(photo_on=SimpleUploadedFile("on.png", on), age="25")
+                self.assertEqual(response.status_code, 200, response.content[:300])
+                data = response.json()
+                self.assertEqual(data["mode"], "color")
+                self.assertEqual(data["verdict"]["code"], expected["verdict"])
+
+    def test_photos_in_the_wrong_slots_are_swapped(self):
+        off, on, expected = fixture_pair("ref_blue")
+        response = self.post_analyze(
+            photo_off=SimpleUploadedFile("off.png", on), photo_on=SimpleUploadedFile("on.png", off),
+            age="25",
+        )
+        self.assertEqual(response.status_code, 200, response.content[:300])
+        data = response.json()
+        self.assertTrue(data["swapped"])
+        self.assertEqual(data["verdict"]["code"], expected["verdict"])
+
+    def test_led_off_photo_alone_is_422(self):
+        for name in ("ref_red", "ref_white", "ref_blue"):
+            with self.subTest(name=name):
+                off, _, _ = fixture_pair(name)
+                response = self.post_analyze(photo_on=SimpleUploadedFile("on.png", off), age="25")
+                self.assertEqual(response.status_code, 422)
+
+    def test_analyze_single_green_photo(self):
+        with open(FIXTURES / "green_on.png", "rb") as handle:
+            on = handle.read()
+        response = self.post_analyze(photo_on=SimpleUploadedFile("on.png", on, "image/png"), age="25")
+        self.assertEqual(response.status_code, 200, response.content[:300])
+        data = response.json()
+        self.assertEqual(data["mode"], "color")
+        # Heel and forefoot are separate prints (the arch does not touch the glass): both kept.
+        heel, forefoot = data["zones"][0]["area"], data["zones"][2]["area"]
+        self.assertGreater(heel, 0.25 * (heel + forefoot))
+        self.assertEqual(data["verdict"]["code"], "high")
+        self.assertTrue(data["toes_excluded"])
+
+    def test_colour_photo_with_backup_uses_colour_first(self):
+        with open(FIXTURES / "green_on.png", "rb") as handle:
+            on = handle.read()
+        response = self.post_analyze(
+            photo_on=SimpleUploadedFile("on.png", on, "image/png"),
+            photo_off=SimpleUploadedFile("off.png", on, "image/png"),  # unused backup
+            age="25",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["mode"], "color")
+
+    def test_colour_area_is_used_before_the_led_off_photo(self):
+        with open(FIXTURES / "green_on.png", "rb") as handle:
+            on = handle.read()
+        off, _, _ = fixture_pair("ref_red")  # unrelated photo: would fail if it were used
+        response = self.post_analyze(
+            photo_on=SimpleUploadedFile("on.png", on, "image/png"),
+            photo_off=SimpleUploadedFile("off.png", off, "image/png"),
+            age="25",
+        )
+        self.assertEqual(response.status_code, 200, response.content[:300])
+        self.assertEqual(response.json()["mode"], "color")
+
     def test_analyze_validation(self):
         off, on, _ = fixture_pair("ref_red")
-        missing = self.post_analyze(photo_off=SimpleUploadedFile("off.png", off), age="25")
+        missing = self.post_analyze(photo_off=SimpleUploadedFile("off.png", off), age="25")  # no LED-on
         self.assertEqual(missing.status_code, 400)
         self.assertIn("LED-on", missing.json()["error"])
 

@@ -13,11 +13,11 @@ from .errors import ApiError
 
 DEFAULTS = {
     "index": 0,
-    "width": 640,
-    "height": 480,
+    "width": 1280,
+    "height": 720,
     "fps": 15,
     "format": "auto",
-    "jpeg_quality": 75,
+    "jpeg_quality": 85,
     "rotate": 0,
     "flip_h": False,
     "flip_v": False,

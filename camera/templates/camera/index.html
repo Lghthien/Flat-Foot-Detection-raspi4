@@ -30,10 +30,11 @@
   <main class="page">
     <section class="intro">
       <div class="eyebrow">Raspberry Pi 4 · DS325 camera station</div>
-      <h1>Two photos. One footprint.<br>An arch index in seconds.</h1>
-      <p>Stand on the glass and take one photo with the LED off and one with the LED on. The Raspberry Pi
-        finds the part of the sole that touches the glass, splits it into heel, midfoot and forefoot, and
-        compares the Arch Index with the reference range for the person's age.</p>
+      <h1>One photo. One footprint.<br>An arch index in seconds.</h1>
+      <p>Stand on the glass and take one photo with the LED on. The parts of the sole that touch the
+        glass light up in the LED colour (any colour); the Raspberry Pi finds that colour, cuts out the lit
+        area, splits it into heel, midfoot and
+        forefoot, and compares the Arch Index with the reference range for the person's age.</p>
     </section>
 
     <section class="card result-card" id="result" hidden aria-live="polite">
@@ -46,14 +47,14 @@
       </div>
 
       <div class="result-panels">
-        <figure class="panel"><figcaption>LED off</figcaption><img id="result-off" alt="LED-off photo"></figure>
         <figure class="panel"><figcaption>LED on</figcaption><img id="result-on" alt="LED-on photo"></figure>
+        <figure class="panel" id="result-off-panel" hidden><figcaption>LED off</figcaption><img id="result-off" alt="LED-off photo"></figure>
         <figure class="panel is-analysis"><figcaption>Analysed footprint</figcaption><img id="result-footprint" alt="Footprint split into heel, midfoot and forefoot"></figure>
       </div>
 
       <div class="result-grid">
         <div class="metric">
-          <div class="metric-label">Arch Index <small>midfoot ÷ sole area</small></div>
+          <div class="metric-label">Arch Index <small>AI = B ÷ (A + B + C)</small></div>
           <div class="metric-value" id="result-ai">—</div>
           <div class="range" id="result-range"></div>
         </div>
@@ -62,16 +63,18 @@
           <div class="verdict-value" id="result-verdict-text">—</div>
         </div>
       </div>
+      <p class="note" id="result-comment"></p>
+      <p class="note" id="result-length"></p>
+      <p class="note" id="result-mode"><i class="led-swatch" id="result-led" hidden></i><span id="result-mode-text"></span></p>
 
       <div class="zone-bar" id="zone-bar" aria-hidden="true"></div>
       <div class="zones" id="zones"></div>
       <p class="note" id="result-toes"></p>
       <p class="warn" id="result-edge" hidden>The footprint touches the edge of the photo, so part of the foot may be
-        cut off. Move the foot towards the middle of the glass and retake both photos.</p>
+        cut off. Move the foot towards the middle of the glass and retake the photos.</p>
 
       <div class="actions">
-        <button class="btn btn-primary" type="button" id="retake-all">Retake both photos</button>
-        <button class="btn" type="button" id="retake-keep">Recapture one photo</button>
+        <button class="btn btn-primary" type="button" id="retake-all">Retake the photos</button>
         <button class="btn" type="button" id="swap-axis" title="Use when HEEL and TOES are detected the wrong way round">Swap heel / toes</button>
       </div>
 
@@ -111,33 +114,33 @@
             <button class="btn btn-icon" type="button" data-orient="flip_v" title="Flip upside down">↕ Flip</button>
           </span>
         </div>
-        <p class="status" id="status" role="status" aria-live="polite">Start the live view, then capture the LED-off photo.</p>
+        <p class="status" id="status" role="status" aria-live="polite">Start the live view, switch the LED on, then capture.</p>
 
         <div class="card-heading compact">
           <span class="step">02</span>
           <div>
-            <h2>Photo pair</h2>
-            <p class="subheading">Capture from the camera, or drop in an existing pair.</p>
+            <h2>Photos</h2>
+            <p class="subheading">LED on is required. LED off is an optional backup, used only when the LED colour cannot be separated (e.g. a white LED).</p>
           </div>
         </div>
         <div class="slots">
-          <div class="slot" data-slot="off">
-            <div class="slot-head"><span class="slot-num">1</span><div><strong>LED off</strong><small>Foot on the glass, LED switched off</small></div></div>
-            <label class="slot-drop">
-              <input type="file" accept="image/*" data-file="off">
-              <img alt="LED-off photo" hidden>
-              <span class="slot-empty">No photo yet · tap to choose a file</span>
-            </label>
-            <button class="btn btn-primary" type="button" data-capture="off">Capture LED off</button>
-          </div>
           <div class="slot" data-slot="on">
-            <div class="slot-head"><span class="slot-num">2</span><div><strong>LED on</strong><small>Switch the LED on, keep the foot still</small></div></div>
+            <div class="slot-head"><span class="slot-num">1</span><div><strong>LED on</strong><small>Foot on the glass, LED switched on</small></div></div>
             <label class="slot-drop">
               <input type="file" accept="image/*" data-file="on">
               <img alt="LED-on photo" hidden>
               <span class="slot-empty">No photo yet · tap to choose a file</span>
             </label>
-            <button class="btn" type="button" data-capture="on">Capture LED on</button>
+            <button class="btn btn-primary" type="button" data-capture="on">Capture LED on</button>
+          </div>
+          <div class="slot" data-slot="off">
+            <div class="slot-head"><span class="slot-num">2</span><div><strong>LED off <em class="optional">optional</em></strong><small>Same position, LED switched off</small></div></div>
+            <label class="slot-drop">
+              <input type="file" accept="image/*" data-file="off">
+              <img alt="LED-off photo" hidden>
+              <span class="slot-empty">No photo yet · tap to choose a file</span>
+            </label>
+            <button class="btn" type="button" data-capture="off">Capture LED off</button>
           </div>
         </div>
 
@@ -167,10 +170,11 @@
 
       <aside class="side">
         <section class="card guide">
-          <h3>How to take a good pair</h3>
+          <h3>How to take a good photo</h3>
           <ol>
-            <li><strong>LED off, foot on the glass</strong>Stand naturally with your weight on the measured foot.</li>
-            <li><strong>LED on, don't move</strong>Only the LED changes between the two photos — the foot and camera stay still.</li>
+            <li><strong>Foot on the glass</strong>Stand naturally with your weight on the measured foot.</li>
+            <li><strong>LED on</strong>Only the parts of the sole touching the glass should glow in the LED colour.</li>
+            <li><strong>Backup: LED off</strong>Optionally switch the LED off without moving and capture again; it is needed for a white LED.</li>
             <li><strong>Whole foot in frame</strong>Leave a margin around the heel and toes.</li>
           </ol>
         </section>

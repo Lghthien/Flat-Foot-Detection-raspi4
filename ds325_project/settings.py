@@ -72,8 +72,8 @@ def _env_int(name, default):
 
 DS325_CAMERA_OPTIONS = {
     "index": _env_int("DS325_CAMERA_INDEX", 0),
-    "width": _env_int("DS325_CAMERA_WIDTH", 640),
-    "height": _env_int("DS325_CAMERA_HEIGHT", 480),
+    "width": _env_int("DS325_CAMERA_WIDTH", 1280),
+    "height": _env_int("DS325_CAMERA_HEIGHT", 720),
     "fps": _env_int("DS325_CAMERA_FPS", 15),
 }
 # Frames averaged (per-pixel median) into each still photo.

@@ -62,27 +62,75 @@ class FootprintNotFound(ApiError):
         super().__init__(
             422,
             "Could not detect a footprint: %s. Check that the LED was switched on "
-            "for the second photo and that the foot did not move." % reason,
+            "and that the foot is pressed on the glass." % reason,
         )
         self.reason = reason
 
 
+def led_gain_balance(off_image, on_image):
+    """> 0 when on_image is the photo with the LED lit: the parts that change get brighter in
+    it (global exposure offset removed), < 0 when the two photos are the wrong way round."""
+    def gray(image):
+        return cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), (7, 7), 0).astype(np.float32)
+    diff = gray(on_image) - gray(off_image)
+    diff -= np.median(diff)
+    changed = np.abs(diff) > footprint.MIN_LED_GAIN
+    return float(diff[changed].sum())
+
+
+def _attempt(segment, on_image, age, flip):
+    """Segment and analyse; returns (result or None, info)."""
+    info = {}
+    mask = segment(info)
+    if mask is None:
+        return None, info
+    result = footprint.analyze_foot(on_image, mask, toe_trim=TOE_TRIM, flip=flip, age=age, info=info)
+    if result is None:
+        info.setdefault("reason", "the footprint is too small or unclear")
+    info["mask"] = mask
+    return result, info
+
+
 def analyze_pair(off_image, on_image, age, flip=False):
-    """Analyse a decoded photo pair and return a JSON-ready result dict."""
-    if on_image.shape != off_image.shape:
+    """Analyse a decoded LED-on photo (and optional LED-off photo); return a JSON-ready dict.
+
+    1. "color": the footprint is the LED-coloured area of the LED-on photo (any LED colour
+       except white; the LED colour is found automatically).
+    2. "pair" (fallback, only with an LED-off photo): when step 1 finds no footprint, the
+       pixels that get brighter when the LED is switched on (LED on - LED off) are used.
+    When both photos are given they may have been put in the wrong slots: each step also
+    tries them the other way round, and "swapped" in the result says so.
+    """
+    if off_image is not None and on_image.shape != off_image.shape:
         on_image = cv2.resize(
             on_image, (off_image.shape[1], off_image.shape[0]), interpolation=cv2.INTER_AREA
         )
+    orders = [(off_image, on_image, False)]
+    if off_image is not None:
+        orders.append((on_image, off_image, True))
+        if led_gain_balance(off_image, on_image) < 0:  # the "LED off" photo is the lit one
+            orders.reverse()
 
-    info = {}
-    mask = footprint.segment_foot_led(off_image, on_image, info)
-    result = (
-        footprint.analyze_foot(on_image, mask, toe_trim=TOE_TRIM, flip=flip, age=age, info=info)
-        if mask is not None
-        else None
-    )
+    # Colour filter on the photo that is lit by the LED, then LED on - LED off (both orders).
+    unlit, lit, swapped = orders[0]
+    attempts = [("color", lit, unlit, swapped)]
+    attempts += [("pair", lit, unlit, swapped) for unlit, lit, swapped in orders if unlit is not None]
+    reasons = []
+    for mode, lit, unlit, swapped in attempts:
+        if mode == "color":
+            result, info = _attempt(lambda i: footprint.segment_foot_color(lit, i), lit, age, flip)
+        else:
+            result, info = _attempt(
+                lambda i: footprint.segment_foot_led(unlit, lit, i), lit, age, flip
+            )
+        if result is not None:
+            break
+        reasons.append(info.get("reason", "the footprint is too small or unclear"))
     if result is None:
-        raise FootprintNotFound(info.get("reason", "the footprint is too small or unclear"))
+        reason = reasons[0] if len(set(reasons)) == 1 else "; ".join(dict.fromkeys(reasons))
+        raise FootprintNotFound(reason)
+    on_image = lit
+    mask = info["mask"]
 
     overlay, areas, ratio, verdict = result
     total = sum(areas)
@@ -91,6 +139,9 @@ def analyze_pair(off_image, on_image, age, flip=False):
         "ok": True,
         "age": age,
         "flip": bool(flip),
+        "mode": mode,
+        "swapped": bool(swapped),
+        "led_color": info.get("led_color"),
         "arch_index": round(float(ratio), 4),
         "verdict": None
         if verdict is None
@@ -99,7 +150,14 @@ def analyze_pair(off_image, on_image, age, flip=False):
             "label": verdict["label"],
             "normal_low": round(float(verdict["low"]), 4),
             "normal_high": round(float(verdict["high"]), 4),
+            "comment": verdict["comment"],
         },
+        "landmarks": {
+            name: {"x": round(info["landmarks"][name][0], 1), "y": round(info["landmarks"][name][1], 1)}
+            for name in ("K", "J")
+        },
+        "length_px": round(info["landmarks"]["length"], 1),
+        "third_px": round(info["landmarks"]["length"] / 3, 1),
         "zones": [
             {
                 "key": key,

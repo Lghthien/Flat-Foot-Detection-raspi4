@@ -2,7 +2,7 @@
 
 HTTP API of the Raspberry Pi 4 foot camera station. The Pi drives the DS325
 (V4L2) camera under the glass plate, captures still photos and analyses an
-LED-off / LED-on photo pair into a footprint report (heel / midfoot / forefoot
+LED-on photo (any LED colour) — optionally with an LED-off photo — into a footprint report (heel / midfoot / forefoot
 areas, Arch Index and an age-based assessment).
 
 The web page at `/` and the Flutter app use the same endpoints. Nothing is
@@ -39,7 +39,7 @@ A missing or wrong token returns HTTP `403`.
 | `GET /api/status` | Camera readiness, resolution, orientation and API limits |
 | `GET /stream.mjpg` | Live MJPEG preview for positioning the foot |
 | `POST /api/capture` | Capture one still photo (JPEG) |
-| `POST /api/analyze` | Analyse an LED-off + LED-on photo pair |
+| `POST /api/analyze` | Analyse an LED-on photo (optionally with an LED-off photo) |
 | `POST /api/settings` | Change orientation, resolution or preview quality |
 
 ### `GET /api/status`
@@ -48,14 +48,14 @@ A missing or wrong token returns HTTP `403`.
 {
   "ok": true,
   "error": "",
-  "width": 640,
-  "height": 480,
+  "width": 1280,
+  "height": 720,
   "fourcc": "MJPG",
   "fps": 15.0,
   "clients": 0,
   "settings": {
-    "index": 0, "width": 640, "height": 480, "fps": 15, "format": "auto",
-    "jpeg_quality": 75, "rotate": 0, "flip_h": false, "flip_v": false
+    "index": 0, "width": 1280, "height": 720, "fps": 15, "format": "auto",
+    "jpeg_quality": 85, "rotate": 0, "flip_h": false, "flip_v": false
   },
   "service": "footscan",
   "api_version": 2,
@@ -99,13 +99,22 @@ Errors: `400` invalid `frames`; `503` the camera has no frames (see the
 
 | Field | Required | Description |
 |---|---|---|
-| `photo_off` | yes | Photo 1, LED **off** (JPEG/PNG/BMP/WEBP, ≤ 12 MB, ≤ 18 MP) |
-| `photo_on` | yes | Photo 2, LED **on**, foot and camera not moved |
+| `photo_on` | yes | Photo with the LED **on** (JPEG/PNG/BMP/WEBP, ≤ 12 MB, ≤ 18 MP) |
+| `photo_off` | no | Same scene with the LED **off**, foot and camera not moved |
 | `age` | yes | Whole years, 0–120; selects the reference range |
 | `flip` | no | `1` swaps heel and toes when the direction was detected wrongly |
 
-If the two photos differ in size, the LED-on photo is resized to the LED-off
-photo.
+The footprint is first taken as the LED-coloured area of `photo_on`
+(`"mode": "color"`): the LED colour is the hue of the most strongly coloured
+pixels, and the footprint is every pixel of that hue with a strong enough colour.
+This works with any coloured LED; `led_color` is the mean colour found. Only when
+that finds no footprint **and** `photo_off` was sent, the pixels that get brighter
+when the LED is switched on (LED on − LED off) are used instead
+(`"mode": "pair"`; also works with a white LED). If the two photos differ in
+size, the LED-on photo is resized to the LED-off photo.
+
+When both photos are sent, the Pi checks which one is lit by the LED; if they
+were sent the wrong way round, it swaps them and returns `"swapped": true`.
 
 Success (`200`):
 
@@ -114,8 +123,15 @@ Success (`200`):
   "ok": true,
   "age": 25,
   "flip": false,
+  "mode": "color",
+  "swapped": false,
+  "led_color": "#9e1712",
   "arch_index": 0.2526,
-  "verdict": {"code": "normal", "label": "Normal arch", "normal_low": 0.21, "normal_high": 0.26},
+  "verdict": {"code": "normal", "label": "Normal arch", "normal_low": 0.21, "normal_high": 0.26,
+              "comment": "AI = 0.253, normal range 0.210 - 0.260. The midfoot (B) contact is in the normal range, so the arch has a normal height."},
+  "landmarks": {"K": {"x": 131.2, "y": 322.9}, "J": {"x": 127.4, "y": 70.1}},
+  "length_px": 252.8,
+  "third_px": 84.3,
   "zones": [
     {"key": "heel", "name": "Heel", "area": 5737, "percent": 31.3, "color": "#0078ff"},
     {"key": "midfoot", "name": "Midfoot", "area": 4630, "percent": 25.3, "color": "#ffdc00"},
@@ -133,7 +149,11 @@ Success (`200`):
 }
 ```
 
-- `arch_index` = midfoot area ÷ (heel + midfoot + forefoot); toes are not counted.
+- `landmarks.K` is the back of the heel and `landmarks.J` the front of the sole (the gap between
+  the ball of the foot and the toes), in pixels of the uploaded photo. The foot length
+  `length_px` = L = |KJ| is split into three equal parts of `third_px` = L/3: A (heel), B (midfoot), C (forefoot).
+- `arch_index` = B ÷ (A + B + C), using the footprint area in each third; toes are not counted.
+- `verdict.comment` is a one-sentence assessment of the sole.
 - `verdict.code` is `high`, `normal` or `flat`. `verdict` is `null` under 4
   years (no reference). Adults (> 18): `< 0.21` high arch, `0.21–0.26`
   normal, `> 0.26` flat foot. Ages 4–18: age-specific reference ±5%.
@@ -170,15 +190,16 @@ Send only the fields to change (JSON):
 Response: the status object (same as `GET /api/status` without the
 `service`/`capture`/`analysis` fields). Unknown fields or invalid values
 return `400`. Changing the resolution or FPS reopens the camera; keep the
-settings unchanged between the two photos of a pair.
+settings unchanged between the two photos of a pair (two-photo mode).
 
 ## Typical client flow
 
 1. `GET /` → CSRF cookie. `GET /api/status` until `ok` is true.
 2. Show `/stream.mjpg` while the user positions the foot.
-3. LED off → `POST /api/capture` → keep the JPEG as `photo_off`.
-4. LED on (foot still) → `POST /api/capture` → keep the JPEG as `photo_on`.
-5. `POST /api/analyze` with both photos and the age; show the report.
+3. LED on → `POST /api/capture` → keep the JPEG as `photo_on`.
+   Optionally LED off (foot still) → `POST /api/capture` → `photo_off`.
+4. Optional backup: LED off, foot still → `POST /api/capture` → keep it as `photo_off`.
+5. `POST /api/analyze` with `photo_on` (+ `photo_off`) and the age; show the report.
 6. If HEEL/TOES are reversed, repeat step 5 with `flip=1`.
 
 ## Security and clinical notes
